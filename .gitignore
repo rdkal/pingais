@@ -1,0 +1,13 @@
+# Build output
+/build/
+*.o
+*.obj
+
+# Test media (provide your own test_video.mp4)
+test_video.mp4
+*.mp4
+
+# Editor / OS noise
+.vscode/
+.idea/
+.DS_Store
