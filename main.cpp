@@ -54,7 +54,9 @@ constexpr double      TABLE_PIXEL_LENGTH        = 600.0;
 constexpr double      REAL_TABLE_LENGTH_METERS  = 2.74;
 // =========================================================================
 
-// Set from the SIGINT handler (Ctrl+C) for a clean shutdown.
+// Cleared by the signal handler so the main loop exits cleanly. Both SIGINT
+// (Ctrl+C) and SIGTERM (what `systemctl stop` sends) are caught, so the
+// end-of-day report is still generated when the service is stopped.
 std::atomic<bool> g_running{true};
 void handleSignal(int) { g_running = false; }
 
@@ -96,33 +98,88 @@ std::string buildDayReport(const DayStats& d) {
     return os.str();
 }
 
+// How the capture source was resolved (see resolveSource()).
+struct CaptureSource {
+    bool        isWebcam = false;
+    int         index    = 0;
+    std::string path;
+};
+
+// Resolve where frames come from. Precedence, highest first:
+//   1. argv[1]                    -- a video path, or "webcam" / a cam index
+//   2. the PINGAIS_SOURCE env var -- same accepted values; lets the systemd
+//                                    service pick the source without a rebuild
+//   3. the USE_WEBCAM / VIDEO_PATH compile-time defaults
+CaptureSource resolveSource(int argc, char** argv) {
+    std::string spec;
+    if (argc > 1) {
+        spec = argv[1];
+    } else if (const char* env = std::getenv("PINGAIS_SOURCE")) {
+        spec = env;
+    } else {
+        spec = USE_WEBCAM ? std::string("webcam") : VIDEO_PATH;
+    }
+
+    const bool allDigits = !spec.empty() &&
+        spec.find_first_not_of("0123456789") == std::string::npos;
+
+    CaptureSource src;
+    if (spec == "webcam" || spec == "cam" || allDigits) {
+        src.isWebcam = true;
+        src.index    = allDigits ? std::stoi(spec) : WEBCAM_INDEX;
+    } else {
+        src.path = spec;
+    }
+    return src;
+}
+
+// Interpret an environment variable as a boolean flag.
+bool envFlag(const char* name) {
+    const char* v = std::getenv(name);
+    if (v == nullptr)
+        return false;
+    const std::string s(v);
+    return s == "1" || s == "true" || s == "TRUE" || s == "yes" || s == "on";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
-    std::signal(SIGINT, handleSignal);
+    // Catch both Ctrl+C and `systemctl stop` so shutdown is always graceful
+    // and the end-of-day report still runs.
+    std::signal(SIGINT,  handleSignal);
+    std::signal(SIGTERM, handleSignal);
+
+    // Headless mode (no OpenCV windows) is intended for a deployed, monitor-
+    // less Pi -- interact with it through the web dashboard instead.
+    const bool headless = envFlag("PINGAIS_HEADLESS");
 
     // --- Open the capture source ------------------------------------------
-    // Optional: pass a video path as argv[1] to override VIDEO_PATH.
+    const CaptureSource source = resolveSource(argc, argv);
     cv::VideoCapture cap;
-    if (USE_WEBCAM) {
-        cap.open(WEBCAM_INDEX);
+    if (source.isWebcam) {
+        cap.open(source.index);
         // Ask the PS3 Eye for the high-frame-rate mode this project relies on.
         cap.set(cv::CAP_PROP_FRAME_WIDTH,  640);
         cap.set(cv::CAP_PROP_FRAME_HEIGHT, 480);
         cap.set(cv::CAP_PROP_FPS,          CAPTURE_FPS);
-        std::cout << "[main] capture source: webcam index " << WEBCAM_INDEX << '\n';
+        std::cout << "[main] capture source: webcam index " << source.index << '\n';
     } else {
-        const std::string path = (argc > 1) ? argv[1] : VIDEO_PATH;
-        cap.open(path);
-        std::cout << "[main] capture source: file \"" << path << "\"\n";
+        cap.open(source.path);
+        std::cout << "[main] capture source: file \"" << source.path << "\"\n";
     }
 
     if (!cap.isOpened()) {
         std::cerr << "[main] ERROR: could not open the capture source.\n"
-                  << "       Place \"" << VIDEO_PATH << "\" next to the binary, "
-                  << "or set USE_WEBCAM = true.\n";
+                  << "       Pass a video path as argv[1], set PINGAIS_SOURCE "
+                     "(a path or \"webcam\"),\n"
+                  << "       or place \"" << VIDEO_PATH
+                  << "\" in the working directory.\n";
         return 1;
     }
+    std::cout << "[main] display mode: "
+              << (headless ? "headless (web dashboard only)" : "windowed")
+              << '\n';
 
     // --- Shared state + module set-up -------------------------------------
     SharedState shared;   // HSV defaults are already tuned for an orange ball
@@ -142,7 +199,7 @@ int main(int argc, char** argv) {
     SlackNotifier slack(hookEnv ? std::string(hookEnv) : std::string());
     if (slack.enabled())
         std::cout << "[slack] enabled -- an end-of-day report will be posted "
-                     "on shutdown (press 'r' to send one now).\n";
+                     "to Slack on shutdown.\n";
     else
         std::cout << "[slack] disabled (SLACK_WEBHOOK_URL not set) -- the "
                      "report will print to the terminal only.\n";
@@ -151,14 +208,20 @@ int main(int argc, char** argv) {
     WebServer web(shared, WEB_PORT);
     web.start();
 
-    // --- OpenCV display windows -------------------------------------------
+    // --- OpenCV display windows (skipped in headless mode) ----------------
     const std::string kRawWindow  = "Ping Pong Tracker - Feed";
     const std::string kMaskWindow = "Ping Pong Tracker - HSV Mask";
-    cv::namedWindow(kRawWindow,  cv::WINDOW_AUTOSIZE);
-    cv::namedWindow(kMaskWindow, cv::WINDOW_AUTOSIZE);
+    if (!headless) {
+        cv::namedWindow(kRawWindow,  cv::WINDOW_AUTOSIZE);
+        cv::namedWindow(kMaskWindow, cv::WINDOW_AUTOSIZE);
+    }
 
-    std::cout << "[main] processing started -- 'q'/ESC quits, 'r' sends a "
-                 "report now.\n";
+    if (headless)
+        std::cout << "[main] processing started -- stop with Ctrl+C or "
+                     "`systemctl stop pingais`.\n";
+    else
+        std::cout << "[main] processing started -- 'q'/ESC quits, 'r' sends "
+                     "a report now.\n";
 
     // Builds the end-of-day report, prints it, and (if configured) queues it
     // for delivery to Slack. Used both on demand ('r') and at shutdown.
@@ -218,6 +281,23 @@ int main(int argc, char** argv) {
         const LiveStats stats = engine.snapshot();
         shared.setStats(stats);
 
+        // --- Periodic terminal report -------------------------------------
+        // Printed every 30 frames. In a deployed service this is captured by
+        // journald, so `journalctl -u pingais -f` shows live statistics.
+        if (++frameIndex % 30 == 0) {
+            std::printf("[STATS] rally=%-3d  speed=%6.2f m/s (%6.1f km/h)  "
+                        "bounces=%-3d  active=%6.1fs  dead=%6.1fs  fps=%5.1f\n",
+                        stats.rallyCount, stats.speedMps, stats.speedKmh,
+                        stats.bounceCount, stats.activeTimeSec,
+                        stats.deadTimeSec, smoothedFps);
+            std::fflush(stdout);
+        }
+
+        // Headless mode: nothing to draw or display -- skip the entire OpenCV
+        // GUI path, which is also a useful CPU saving on a deployed Pi.
+        if (headless)
+            continue;
+
         // --- Draw overlays directly on the raw feed -----------------------
         // Net line.
         cv::line(frame,
@@ -267,16 +347,6 @@ int main(int argc, char** argv) {
         cv::imshow(kRawWindow,  frame);
         cv::imshow(kMaskWindow, mask);
 
-        // --- Periodic terminal report -------------------------------------
-        if (++frameIndex % 30 == 0) {
-            std::printf("[STATS] rally=%-3d  speed=%6.2f m/s (%6.1f km/h)  "
-                        "bounces=%-3d  active=%6.1fs  dead=%6.1fs  fps=%5.1f\n",
-                        stats.rallyCount, stats.speedMps, stats.speedKmh,
-                        stats.bounceCount, stats.activeTimeSec,
-                        stats.deadTimeSec, smoothedFps);
-            std::fflush(stdout);
-        }
-
         // --- Handle keyboard ----------------------------------------------
         const int key = cv::waitKey(1) & 0xFF;
         if (key == 'q' || key == 27)        // 'q' or ESC -- quit
@@ -297,7 +367,8 @@ int main(int argc, char** argv) {
 
     web.stop();
     cap.release();
-    cv::destroyAllWindows();
+    if (!headless)
+        cv::destroyAllWindows();
     std::cout << "[main] done.\n";
     return 0;
 }

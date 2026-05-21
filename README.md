@@ -78,36 +78,143 @@ The binary is produced at `build/pingais`.
 
 ## Running
 
-By default the program reads from a video file named `test_video.mp4` in the
-current directory:
-
 ```bash
-./build/pingais                 # uses ./test_video.mp4
-./build/pingais my_clip.mp4     # or pass a path explicitly
+./build/pingais                 # default source (./test_video.mp4)
+./build/pingais my_clip.mp4     # an explicit video file
+./build/pingais webcam          # live camera 0 (the overhead PS3 Eye)
 ```
 
 Then open the dashboard in a browser: **http://localhost:8080/**
 
-### Keyboard controls (focus an OpenCV window)
+### Runtime options (environment variables)
 
-| Key       | Action                              |
-|-----------|-------------------------------------|
-| `q` / ESC | Quit (triggers the end-of-day report)|
-| `r`       | Send the report to Slack right now  |
+One binary can be reconfigured without recompiling — the systemd deployment
+below relies on these:
 
-`Ctrl+C` in the terminal also shuts down cleanly and sends the report.
+| Variable            | Values                        | Purpose                                      |
+|---------------------|-------------------------------|----------------------------------------------|
+| `PINGAIS_SOURCE`    | `webcam`, a number, or a path | Capture source (overridden by `argv[1]`)     |
+| `PINGAIS_HEADLESS`  | `1` / `0`                     | `1` = no OpenCV windows (web dashboard only) |
+| `SLACK_WEBHOOK_URL` | a Slack Incoming Webhook URL  | Enables the end-of-day Slack report          |
 
-### Switching to a live webcam
+Example — live camera, headless, with Slack:
 
-Edit the configuration block near the top of `main.cpp`:
-
-```cpp
-constexpr bool USE_WEBCAM   = true;   // was false
-constexpr int  WEBCAM_INDEX = 0;      // cv::VideoCapture(0)
+```bash
+export SLACK_WEBHOOK_URL="https://hooks.slack.com/services/XXX/YYY/ZZZ"
+PINGAIS_SOURCE=webcam PINGAIS_HEADLESS=1 ./build/pingais
 ```
 
-Rebuild (`cmake --build build`). In webcam mode the program also requests
-640x480 @ 60 FPS from the camera — the PS3 Eye's high-frame-rate mode.
+In webcam mode the program requests 640x480 @ 60 FPS — the PS3 Eye's
+high-frame-rate mode.
+
+### Keyboard controls (windowed mode — focus an OpenCV window)
+
+| Key       | Action                                |
+|-----------|---------------------------------------|
+| `q` / ESC | Quit (triggers the end-of-day report) |
+| `r`       | Send the report to Slack right now    |
+
+`Ctrl+C` (SIGINT) and `systemctl stop` (SIGTERM) also shut down cleanly and
+send the end-of-day report.
+
+### Compile-time defaults
+
+`USE_WEBCAM`, `VIDEO_PATH`, `WEB_PORT` and the speed-calibration placeholders
+live in the configuration block at the top of `main.cpp`. The environment
+variables above override the source/display defaults at runtime.
+
+---
+
+## Deploy to a Raspberry Pi (systemd service)
+
+For an always-on rig you want the tracker to start on boot, restart itself if
+it crashes, and keep running after you close the SSH session. The `deploy/`
+directory handles all of that:
+
+```
+deploy/
+├── install.sh        One-shot installer (build + install + enable service)
+├── pingais.service   systemd unit template
+└── pingais.env       Service configuration (Slack URL, source, headless)
+```
+
+### 1. Copy the project onto the Pi
+
+```bash
+git clone <your-repo-url> pingais
+cd pingais
+```
+
+### 2. Run the installer
+
+```bash
+sudo ./deploy/install.sh
+```
+
+It will:
+
+- install the build dependencies (`build-essential cmake libopencv-dev libssl-dev`);
+- compile an optimised, **Cortex-A72-tuned** binary and install it to
+  `/usr/local/bin/pingais`;
+- create the data directory `/opt/pingais` (the service's working directory);
+- install the config file to `/etc/pingais/pingais.env`;
+- install and **enable** the `pingais` systemd service (so it starts on boot);
+- add your user to the `video` group so the service can open the camera.
+
+### 3. Configure
+
+Edit `/etc/pingais/pingais.env`:
+
+```ini
+SLACK_WEBHOOK_URL=https://hooks.slack.com/services/XXX/YYY/ZZZ
+PINGAIS_SOURCE=webcam
+PINGAIS_HEADLESS=1
+```
+
+If you use a video file instead of a camera, copy it into `/opt/pingais/`
+and set `PINGAIS_SOURCE` to its filename.
+
+### 4. Start it
+
+```bash
+sudo systemctl start pingais       # start now
+journalctl -u pingais -f           # follow the live logs / [STATS] lines
+```
+
+The dashboard is then reachable from any device on the network at
+**http://&lt;pi-ip&gt;:8080/**.
+
+### Managing the service
+
+| Command                          | What it does                              |
+|-----------------------------------|-------------------------------------------|
+| `sudo systemctl status pingais`   | Show current state                        |
+| `sudo systemctl restart pingais`  | Apply config changes from `pingais.env`   |
+| `sudo systemctl stop pingais`     | Stop (sends the end-of-day Slack report)  |
+| `sudo systemctl disable pingais`  | Stop starting it on boot                  |
+| `journalctl -u pingais -f`        | Follow the logs                           |
+
+Stopping the service sends `SIGTERM`, which the program handles gracefully —
+so **the end-of-day report is posted to Slack every time the service is
+stopped** (including on a clean Pi shutdown).
+
+### Headless vs windowed on the Pi
+
+The service runs **headless** by default (`PINGAIS_HEADLESS=1`): no OpenCV
+windows, just the web dashboard — ideal for a Pi with no monitor. To show the
+two OpenCV windows on an attached monitor instead, set `PINGAIS_HEADLESS=0`
+in `pingais.env`, then uncomment the `DISPLAY` / `XAUTHORITY` lines in
+`/etc/systemd/system/pingais.service` (the Pi must be set to boot into the
+desktop with autologin) and run
+`sudo systemctl daemon-reload && sudo systemctl restart pingais`.
+
+### Updating after a code change
+
+```bash
+cd pingais && git pull
+sudo ./deploy/install.sh           # rebuilds and reinstalls
+sudo systemctl restart pingais
+```
 
 ---
 
@@ -201,6 +308,10 @@ pingais/
 │   ├── WebServer.hpp       cpp-httplib dashboard server
 │   └── SlackNotifier.hpp   Slack webhook client (worker thread)
 ├── src/                    Implementations of the modules above
+├── deploy/
+│   ├── install.sh          Raspberry Pi installer (build + systemd service)
+│   ├── pingais.service     systemd unit template
+│   └── pingais.env         Service configuration template
 └── third_party/
     └── httplib.h           Vendored cpp-httplib single header
 ```

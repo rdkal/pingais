@@ -1,0 +1,27 @@
+[Unit]
+Description=Ping Pong Tracking System
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=/opt/pingais
+EnvironmentFile=/etc/pingais/pingais.env
+ExecStart=/usr/local/bin/pingais
+Restart=on-failure
+RestartSec=5
+# Give the end-of-day Slack report time to flush before the process is killed.
+# systemd stops the service with SIGTERM, which the program handles gracefully.
+TimeoutStopSec=25
+
+# --- Windowed mode on an attached monitor (optional) -------------------------
+# The service runs headless by default (PINGAIS_HEADLESS=1 in pingais.env).
+# To show the two OpenCV windows on the Pi's desktop instead, set
+# PINGAIS_HEADLESS=0 in /etc/pingais/pingais.env and uncomment the two lines
+# below (the Pi must be configured for desktop autologin):
+#Environment=DISPLAY=:0
+#Environment=XAUTHORITY=/home/__USER__/.Xauthority
+
+[Install]
+WantedBy=multi-user.target
