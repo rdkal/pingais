@@ -18,13 +18,17 @@
 #include <chrono>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <string>
 
 #include <opencv2/opencv.hpp>
 
 #include "BallTracker.hpp"
 #include "SharedState.hpp"
+#include "SlackNotifier.hpp"
 #include "StatsEngine.hpp"
 #include "WebServer.hpp"
 
@@ -57,6 +61,39 @@ void handleSignal(int) { g_running = false; }
 // Round a floating-point point to an integer pixel for OpenCV drawing.
 inline cv::Point toPixel(const cv::Point2f& p) {
     return cv::Point(cvRound(p.x), cvRound(p.y));
+}
+
+// Format a duration in seconds as a compact "1h 02m 03s" / "2m 03s" string.
+std::string formatDuration(double seconds) {
+    long total = static_cast<long>(seconds);
+    const long h = total / 3600; total %= 3600;
+    const long m = total / 60;   total %= 60;
+    char buf[40];
+    if (h > 0)
+        std::snprintf(buf, sizeof(buf), "%ldh %02ldm %02lds", h, m, total);
+    else
+        std::snprintf(buf, sizeof(buf), "%ldm %02lds", m, total);
+    return buf;
+}
+
+// Render the session aggregate as a human-readable end-of-day report.
+std::string buildDayReport(const DayStats& d) {
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(2);
+    os << "Ping Pong Tracker -- End of Day Report\n"
+       << "Session started : " << d.sessionStart << "\n"
+       << "Session duration: " << formatDuration(d.sessionDurationSec) << "\n"
+       << "----------------------------------------\n"
+       << "Rallies played    : " << d.rallies << "\n"
+       << "Net crossings     : " << d.totalNetCrossings << "\n"
+       << "Longest rally     : " << d.longestRally << " crossings\n"
+       << "Total bounces     : " << d.totalBounces << "\n"
+       << "Top ball speed    : " << d.topSpeedMps << " m/s ("
+                                 << d.topSpeedKmh << " km/h)\n"
+       << "Average ball speed: " << d.avgSpeedMps << " m/s\n"
+       << "Ball in play      : " << formatDuration(d.activeTimeSec) << "\n"
+       << "Idle / dead time  : " << formatDuration(d.deadTimeSec) << "\n";
+    return os.str();
 }
 
 } // namespace
@@ -98,6 +135,18 @@ int main(int argc, char** argv) {
     BallTracker tracker;          // default detection parameters
     StatsEngine engine(statsCfg); // netY is set once the first frame arrives
 
+    // --- Slack end-of-day reporting ---------------------------------------
+    // The webhook URL is read from the SLACK_WEBHOOK_URL environment variable.
+    // If it is unset, Slack is disabled and the report only prints to stdout.
+    const char* const hookEnv = std::getenv("SLACK_WEBHOOK_URL");
+    SlackNotifier slack(hookEnv ? std::string(hookEnv) : std::string());
+    if (slack.enabled())
+        std::cout << "[slack] enabled -- an end-of-day report will be posted "
+                     "on shutdown (press 'r' to send one now).\n";
+    else
+        std::cout << "[slack] disabled (SLACK_WEBHOOK_URL not set) -- the "
+                     "report will print to the terminal only.\n";
+
     // --- Start the web server on its own thread ---------------------------
     WebServer web(shared, WEB_PORT);
     web.start();
@@ -108,8 +157,22 @@ int main(int argc, char** argv) {
     cv::namedWindow(kRawWindow,  cv::WINDOW_AUTOSIZE);
     cv::namedWindow(kMaskWindow, cv::WINDOW_AUTOSIZE);
 
-    std::cout << "[main] processing started -- press 'q' or ESC in a window "
-                 "to quit.\n";
+    std::cout << "[main] processing started -- 'q'/ESC quits, 'r' sends a "
+                 "report now.\n";
+
+    // Builds the end-of-day report, prints it, and (if configured) queues it
+    // for delivery to Slack. Used both on demand ('r') and at shutdown.
+    auto sendDayReport = [&](const char* reason) {
+        const DayStats   day    = engine.dayStats();
+        const std::string report = buildDayReport(day);
+        std::cout << "\n========== " << reason << " ==========\n"
+                  << report
+                  << "=======================================\n";
+        if (slack.enabled()) {
+            slack.send(report);
+            std::cout << "[slack] report queued for delivery.\n";
+        }
+    };
 
     cv::Mat frame;
     cv::Mat mask;
@@ -216,12 +279,22 @@ int main(int argc, char** argv) {
 
         // --- Handle keyboard ----------------------------------------------
         const int key = cv::waitKey(1) & 0xFF;
-        if (key == 'q' || key == 27)   // 'q' or ESC
+        if (key == 'q' || key == 27)        // 'q' or ESC -- quit
             break;
+        if (key == 'r')                     // 'r' -- send a report right now
+            sendDayReport("ON-DEMAND REPORT");
     }
     // ===================== END OF PROCESSING LOOP ========================
 
     std::cout << "[main] shutting down...\n";
+
+    // End-of-day report: print it and post it to Slack before we exit.
+    sendDayReport("END OF DAY REPORT");
+    if (slack.enabled()) {
+        std::cout << "[slack] flushing pending messages...\n";
+        slack.flush();
+    }
+
     web.stop();
     cap.release();
     cv::destroyAllWindows();

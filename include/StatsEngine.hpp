@@ -14,6 +14,7 @@
 // feeds it one Detection per frame.
 //
 #include <deque>
+#include <string>
 #include <vector>
 
 #include <opencv2/core.hpp>
@@ -22,6 +23,24 @@
 #include "SharedState.hpp"
 
 namespace pingais {
+
+// ---------------------------------------------------------------------------
+// Session-wide aggregate ("all the plays today"), used for the end-of-day
+// report that gets posted to Slack.
+// ---------------------------------------------------------------------------
+struct DayStats {
+    std::string sessionStart;            // local time the tracker started
+    double      sessionDurationSec = 0;  // active + dead time
+    double      activeTimeSec      = 0;  // ball in play
+    double      deadTimeSec        = 0;  // ball missing / idle
+    int         rallies            = 0;  // distinct rallies played
+    int         totalNetCrossings  = 0;  // sum of every rally's net crossings
+    int         longestRally       = 0;  // most net crossings in a single rally
+    int         totalBounces       = 0;  // bounces detected all session
+    double      topSpeedMps        = 0;  // fastest ball speed seen
+    double      topSpeedKmh        = 0;
+    double      avgSpeedMps        = 0;  // mean ball speed while in play
+};
 
 // ---------------------------------------------------------------------------
 // Calibration / behaviour constants. The two PLACEHOLDER fields must be
@@ -59,6 +78,10 @@ public:
     // Current statistics, ready to be copied into SharedState.
     LiveStats snapshot() const { return stats_; }
 
+    // Session-wide aggregate for the end-of-day Slack report. Finalises any
+    // rally that is still in progress so the numbers are complete.
+    DayStats dayStats() const;
+
     // Drawing helpers for the OpenCV display.
     const std::deque<cv::Point2f>&  trajectory() const { return trajectory_; }
     const std::vector<cv::Point2f>& bounces()    const { return bounces_; }
@@ -79,6 +102,15 @@ private:
     double prevY_             = 0.0;
     int    lostFrames_        = 0;
     double sinceLastBounceSec_ = 1e9;       // large -> first bounce is never debounced out
+
+    // --- Session-wide accumulators (feed DayStats) -------------------------
+    std::string sessionStart_;              // local time the engine was created
+    int    rallies_           = 0;          // completed rallies
+    int    totalNetCrossings_ = 0;          // crossings across all completed rallies
+    int    longestRally_      = 0;          // best completed rally
+    double topSpeedMps_       = 0.0;        // fastest speed seen this session
+    double speedSum_          = 0.0;        // running sum for the average
+    long   speedSamples_      = 0;          // number of speed measurements taken
 };
 
 } // namespace pingais

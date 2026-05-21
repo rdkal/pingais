@@ -3,12 +3,20 @@
 //
 #include "StatsEngine.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <ctime>
 #include <iostream>
 
 namespace pingais {
 
-StatsEngine::StatsEngine(const StatsConfig& cfg) : cfg_(cfg) {}
+StatsEngine::StatsEngine(const StatsConfig& cfg) : cfg_(cfg) {
+    // Stamp the session start time so the end-of-day report can show it.
+    const std::time_t now = std::time(nullptr);
+    char buf[32] = {0};
+    std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", std::localtime(&now));
+    sessionStart_ = buf;
+}
 
 void StatsEngine::update(const Detection& det) {
     // Every frame represents a fixed slice of time. All timing in this
@@ -47,12 +55,18 @@ void StatsEngine::update(const Detection& det) {
         stats_.speedKmh = 0.0;
         ++lostFrames_;
 
-        // The ball has been missing too long -- the rally is over, so reset
-        // the count and clear the history that fed speed / bounce maths.
+        // The ball has been missing too long -- the rally is over, so fold it
+        // into the session totals, reset the count, and clear the history
+        // that fed the speed / bounce maths.
         if (lostFrames_ > static_cast<int>(cfg_.rallyResetSeconds * cfg_.fps)) {
-            if (stats_.rallyCount != 0)
+            if (stats_.rallyCount > 0) {
+                ++rallies_;
+                totalNetCrossings_ += stats_.rallyCount;
+                longestRally_ = std::max(longestRally_, stats_.rallyCount);
                 std::cout << "[RALLY] ball lost > " << cfg_.rallyResetSeconds
-                          << "s -- rally reset (was " << stats_.rallyCount << ")\n";
+                          << "s -- rally ended (" << stats_.rallyCount
+                          << " crossings)\n";
+            }
             stats_.rallyCount = 0;
             hasPrevY_         = false;
             trajectory_.clear();
@@ -110,6 +124,35 @@ void StatsEngine::updateSpeed() {
 
     stats_.speedMps = distanceM / elapsedSec;
     stats_.speedKmh = stats_.speedMps * 3.6;
+
+    // Feed the session-wide top-speed and average-speed accumulators.
+    topSpeedMps_ = std::max(topSpeedMps_, stats_.speedMps);
+    speedSum_   += stats_.speedMps;
+    ++speedSamples_;
+}
+
+// ---------------------------------------------------------------------------
+// Build the session aggregate. Any rally still in progress is finalised into
+// the totals here, so the report is correct even mid-rally at shutdown.
+// ---------------------------------------------------------------------------
+DayStats StatsEngine::dayStats() const {
+    const int liveRally = stats_.rallyCount;   // possibly an in-progress rally
+
+    DayStats d;
+    d.sessionStart       = sessionStart_;
+    d.activeTimeSec      = stats_.activeTimeSec;
+    d.deadTimeSec        = stats_.deadTimeSec;
+    d.sessionDurationSec = stats_.activeTimeSec + stats_.deadTimeSec;
+    d.rallies            = rallies_ + (liveRally > 0 ? 1 : 0);
+    d.totalNetCrossings  = totalNetCrossings_ + liveRally;
+    d.longestRally       = std::max(longestRally_, liveRally);
+    d.totalBounces       = static_cast<int>(bounces_.size());
+    d.topSpeedMps        = topSpeedMps_;
+    d.topSpeedKmh        = topSpeedMps_ * 3.6;
+    d.avgSpeedMps        = speedSamples_ > 0
+                               ? speedSum_ / static_cast<double>(speedSamples_)
+                               : 0.0;
+    return d;
 }
 
 // ---------------------------------------------------------------------------

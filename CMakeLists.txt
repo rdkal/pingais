@@ -6,6 +6,7 @@ project(pingais LANGUAGES CXX)
 #
 #   Dependencies:
 #     * OpenCV 4 (apt: libopencv-dev)        -- linked via find_package
+#     * OpenSSL  (apt: libssl-dev)           -- HTTPS for Slack webhook posts
 #     * cpp-httplib (header-only)            -- vendored in third_party/
 #     * a threading library (pthread)        -- linked via Threads::Threads
 # ---------------------------------------------------------------------------
@@ -23,6 +24,7 @@ endif()
 # --- Dependencies ----------------------------------------------------------
 find_package(OpenCV REQUIRED)
 find_package(Threads REQUIRED)   # provides Threads::Threads (-pthread)
+find_package(OpenSSL REQUIRED)   # needed for HTTPS posts to the Slack webhook
 
 # --- Executable ------------------------------------------------------------
 add_executable(pingais
@@ -30,6 +32,7 @@ add_executable(pingais
     src/BallTracker.cpp
     src/StatsEngine.cpp
     src/WebServer.cpp
+    src/SlackNotifier.cpp
 )
 
 target_include_directories(pingais PRIVATE
@@ -38,11 +41,16 @@ target_include_directories(pingais PRIVATE
     ${OpenCV_INCLUDE_DIRS}
 )
 
+# Compile cpp-httplib with TLS support so the Slack webhook (https://) works.
+target_compile_definitions(pingais PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)
+
 # Threads::Threads pulls in pthread, which both std::thread and cpp-httplib
 # need for the web server / networking.
 target_link_libraries(pingais PRIVATE
     ${OpenCV_LIBS}
     Threads::Threads
+    OpenSSL::SSL
+    OpenSSL::Crypto
 )
 
 # --- Optimisation ----------------------------------------------------------
